@@ -182,6 +182,53 @@ class Database:
                     PRIMARY KEY (dia, versao)
                 );
 
+                -- Fila de envio da lista de presentes ao sistema de gestão.
+                --
+                -- Fila, e não envio direto: o Pi fica numa escola com rede
+                -- instável, e um POST que falha no segundo errado não pode
+                -- sumir. Uma linha por (dia, entrega) — o mesmo par que o
+                -- outro lado usa para descartar entrega velha.
+                --
+                -- status: pendente -> enviada     (só com resposta 2xx)
+                --         pendente -> recusada    (400/404/409/422 e afins:
+                --                                  reenviar nunca conserta)
+                --         pendente/recusada -> substituida (veio entrega mais
+                --                                  nova do mesmo dia; cada envio
+                --                                  é a lista inteira, então a
+                --                                  antiga não precisa mais sair)
+                -- Nenhuma linha é apagada: é o histórico do que foi mandado.
+                --
+                -- `assinatura` resume o conteúdo SEM `entrega` e `gerado_em`
+                -- (que mudam sempre), para saber se a lista mudou de verdade.
+                -- `payload` tem nomes de criança; `ultimo_erro` nunca tem.
+                CREATE TABLE IF NOT EXISTS entregas (
+                    dia               TEXT    NOT NULL,
+                    entrega           INTEGER NOT NULL,
+                    escola_id         TEXT,
+                    payload           TEXT    NOT NULL,
+                    assinatura        TEXT    NOT NULL,
+                    status            TEXT    NOT NULL DEFAULT 'pendente',
+                    tentativas        INTEGER NOT NULL DEFAULT 0,
+                    criada_em         REAL    NOT NULL,
+                    proxima_tentativa REAL    NOT NULL,
+                    ultima_tentativa  REAL,
+                    enviada_em        REAL,
+                    ultimo_erro       TEXT,
+                    PRIMARY KEY (dia, entrega)
+                );
+                CREATE INDEX IF NOT EXISTS idx_entregas_fila
+                    ON entregas(status, proxima_tentativa);
+
+                -- Estado da última execução do envio, para o /health mostrar
+                -- o que o log mostraria — ninguém lê log de Pi. Chave/valor
+                -- (JSON) porque são poucas coisas soltas: última execução e
+                -- último dia pulado por não ter ninguém.
+                CREATE TABLE IF NOT EXISTS integracao_estado (
+                    chave          TEXT PRIMARY KEY,
+                    valor          TEXT NOT NULL,
+                    atualizado_em  REAL NOT NULL
+                );
+
                 -- Rótulo de uma detecção ESPECÍFICA: "esta aqui não é ela".
                 --
                 -- Mais fino que attendance_overrides, que fala de pessoa/dia.
@@ -1324,3 +1371,154 @@ class Database:
             con.execute("VACUUM")
         finally:
             con.close()
+
+    # ---- fila de envio à gestão (ver tabela `entregas`) ---------------------
+    def ultima_entrega(self, dia: str) -> dict | None:
+        """A entrega que vale para o dia: a mais nova que não foi substituída.
+
+        É contra ela que se compara a lista de agora. Pendente também conta:
+        se a que está na fila já tem este conteúdo, não há o que enfileirar —
+        a drenagem vai mandá-la.
+        """
+        with self._connect() as con:
+            r = con.execute(
+                "SELECT dia, entrega, status, assinatura, tentativas, ultimo_erro "
+                "FROM entregas WHERE dia=? AND status <> 'substituida' "
+                "ORDER BY entrega DESC LIMIT 1", (dia,)).fetchone()
+        return dict(r) if r else None
+
+    def enfileirar_entrega(self, dia: str, escola_id, montar_payload,
+                           assinatura: str, agora: float) -> int:
+        """Grava a próxima entrega do dia e devolve o número dela.
+
+        `montar_payload(entrega)` recebe o número e devolve o dict do corpo —
+        o número faz parte do payload e só é conhecido dentro da transação.
+        Número e gravação saem da mesma transação IMMEDIATE: dois disparos ao
+        mesmo tempo (o timer e um `--dia` manual) não pegam o mesmo número.
+
+        Pendentes e recusadas anteriores do dia viram `substituida`: cada
+        envio é a lista inteira, então só a mais nova precisa sair.
+        """
+        con = self._connect()
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            n = int(con.execute(
+                "SELECT COALESCE(MAX(entrega), 0) + 1 FROM entregas WHERE dia=?",
+                (dia,)).fetchone()[0])
+            payload = montar_payload(n)
+            con.execute(
+                "UPDATE entregas SET status='substituida' "
+                "WHERE dia=? AND status IN ('pendente', 'recusada')", (dia,))
+            con.execute(
+                "INSERT INTO entregas (dia, entrega, escola_id, payload, "
+                "assinatura, status, tentativas, criada_em, proxima_tentativa) "
+                "VALUES (?, ?, ?, ?, ?, 'pendente', 0, ?, ?)",
+                (dia, n, escola_id, json.dumps(payload, ensure_ascii=False),
+                 assinatura, agora, agora))
+            con.commit()
+        except Exception:
+            con.rollback()
+            raise
+        finally:
+            con.close()
+        return n
+
+    def entregas_prontas(self, agora: float, dia: str = None) -> list[dict]:
+        """Pendentes cuja próxima tentativa já venceu, da mais velha à mais nova.
+
+        Com `dia`, as daquele dia saem mesmo dentro da espera: é o reenvio
+        manual, e quem o pediu quer a tentativa agora.
+        """
+        if dia:
+            sql, args = ("SELECT * FROM entregas WHERE status='pendente' AND "
+                         "(proxima_tentativa <= ? OR dia = ?) "
+                         "ORDER BY dia, entrega", (agora, dia))
+        else:
+            sql, args = ("SELECT * FROM entregas WHERE status='pendente' AND "
+                         "proxima_tentativa <= ? ORDER BY dia, entrega", (agora,))
+        with self._connect() as con:
+            rows = con.execute(sql, args).fetchall()
+        saida = []
+        for r in rows:
+            d = dict(r)
+            d["payload"] = json.loads(d["payload"])
+            saida.append(d)
+        return saida
+
+    def registrar_tentativa(self, dia: str, entrega: int, status: str,
+                            agora: float, erro: str = None,
+                            proxima: float = None) -> None:
+        """Resultado de uma tentativa de envio. `erro` nunca leva payload."""
+        with self._connect() as con:
+            con.execute(
+                "UPDATE entregas SET status=?, tentativas=tentativas+1, "
+                "ultima_tentativa=?, ultimo_erro=?, "
+                "proxima_tentativa=COALESCE(?, proxima_tentativa), "
+                "enviada_em=CASE WHEN ?='enviada' THEN ? ELSE enviada_em END "
+                "WHERE dia=? AND entrega=?",
+                (status, agora, erro, proxima, status, agora, dia, int(entrega)))
+
+    def reenfileirar_recusadas(self, agora: float) -> int:
+        """Devolve as recusadas à fila, depois que alguém corrigiu a causa."""
+        with self._connect() as con:
+            return con.execute(
+                "UPDATE entregas SET status='pendente', proxima_tentativa=? "
+                "WHERE status='recusada'", (agora,)).rowcount or 0
+
+    def dias_com_entrega(self, desde: str, ate: str) -> list[str]:
+        """Dias em [desde, ate) que já tiveram alguma entrega."""
+        with self._connect() as con:
+            return [r["dia"] for r in con.execute(
+                "SELECT DISTINCT dia FROM entregas WHERE dia >= ? AND dia < ? "
+                "ORDER BY dia", (desde, ate))]
+
+    def resumo_entregas(self) -> dict:
+        """Números da fila para o /health. Nenhum nome, nenhum payload."""
+        with self._connect() as con:
+            pend = con.execute(
+                "SELECT COUNT(*), MIN(criada_em) FROM entregas "
+                "WHERE status='pendente'").fetchone()
+            recusadas = con.execute(
+                "SELECT COUNT(*) FROM entregas WHERE status='recusada'"
+                ).fetchone()[0]
+            # Um erro por situação: o motivo de uma recusa (ex.: HTTP 404) e o
+            # de uma pendente (ex.: timeout) pedem ações diferentes, e mostrar
+            # só o mais recente faria a tela apontar a causa errada.
+            def ultimo(status):
+                r = con.execute(
+                    "SELECT ultimo_erro FROM entregas WHERE status=? AND "
+                    "ultimo_erro IS NOT NULL ORDER BY ultima_tentativa DESC "
+                    "LIMIT 1", (status,)).fetchone()
+                return r[0] if r else None
+            erro_recusada, erro_pendente = ultimo("recusada"), ultimo("pendente")
+            erro = con.execute(
+                "SELECT ultimo_erro FROM entregas "
+                "WHERE status IN ('pendente', 'recusada') AND ultimo_erro IS NOT NULL "
+                "ORDER BY ultima_tentativa DESC LIMIT 1").fetchone()
+            ok = con.execute(
+                "SELECT MAX(enviada_em) FROM entregas WHERE status='enviada'"
+                ).fetchone()[0]
+        return {"pendentes": int(pend[0]), "pendente_mais_antiga": pend[1],
+                "recusadas": int(recusadas),
+                "ultimo_erro": erro[0] if erro else None,
+                "erro_recusada": erro_recusada, "erro_pendente": erro_pendente,
+                "ultimo_envio_ok": ok}
+
+    def salvar_estado_integracao(self, chave: str, valor: dict,
+                                 agora: float) -> None:
+        with self._connect() as con:
+            con.execute(
+                "INSERT INTO integracao_estado (chave, valor, atualizado_em) "
+                "VALUES (?, ?, ?) ON CONFLICT(chave) DO UPDATE SET "
+                "valor=excluded.valor, atualizado_em=excluded.atualizado_em",
+                (chave, json.dumps(valor, ensure_ascii=False), agora))
+
+    def estado_integracao(self, chave: str) -> dict | None:
+        with self._connect() as con:
+            r = con.execute("SELECT valor FROM integracao_estado WHERE chave=?",
+                            (chave,)).fetchone()
+        return json.loads(r["valor"]) if r else None
+
+    def apagar_estado_integracao(self, chave: str) -> None:
+        with self._connect() as con:
+            con.execute("DELETE FROM integracao_estado WHERE chave=?", (chave,))

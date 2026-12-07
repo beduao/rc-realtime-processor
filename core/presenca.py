@@ -50,6 +50,21 @@ class Presenca:
         self.tracks_base = tracks_base
         self.escola_id = escola_id
 
+    @classmethod
+    def do_config(cls, cfg, db) -> "Presenca":
+        """A mesma montagem que a API usa, a partir do config.
+
+        Pastas e escola lidas do mesmo jeito que a API lê — é o que garante
+        que o envio à gestão e a rota `/attendance/presentes` produzam a mesma
+        lista.
+        """
+        from .config import project_path
+        snap = project_path(cfg.storage.snapshots_dir).resolve()
+        tracks = project_path(
+            (cfg.get("tracking") or {}).get("crops_dir", "data/tracks")).resolve()
+        escola = str((cfg.get("escola") or {}).get("id") or "").strip()
+        return cls(db, snap, tracks, escola)
+
     def janela(self, dia: str, inicio: str, fim: str):
         """Converte dia + horas em uma janela de timestamps no fuso LOCAL do Pi.
 

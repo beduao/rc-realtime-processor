@@ -272,7 +272,7 @@ else
   # O `tr -d '\r'` é proteção contra arquivos vindos do Windows: um CRLF numa
   # unit faz o \r entrar no argumento do ExecStart e o serviço não sobe.
   for unit in facial-api.service facial-worker.service facial-cleanup.service \
-              facial-batch.service; do
+              facial-batch.service facial-envio.service; do
     tr -d '\r' < "$PROJ/systemd/$unit" | sed \
         -e "s|__USER__|$RUN_USER|g" \
         -e "s|__DIR__|$PROJ|g" \
@@ -282,7 +282,7 @@ else
         -e "s|__MAX_MB__|$MAX_MB|g" \
         > "$TMP/$unit"
   done
-  for t in facial-cleanup.timer facial-batch.timer; do
+  for t in facial-cleanup.timer facial-batch.timer facial-envio.timer; do
     tr -d '\r' < "$PROJ/systemd/$t" > "$TMP/$t"
   done
 
@@ -300,6 +300,12 @@ else
   # termina em segundos sem fazer nada.
   sudo systemctl enable --now facial-batch.timer >/dev/null
   ok "facial-batch.timer habilitado (lote a cada 10 min; ocioso sem pendência)"
+
+  # Envio à gestão: também sempre ligado. Sem o bloco integracao preenchido
+  # no config.yaml, o script só registra "não configurada" e sai — então dá
+  # para deixar o agendamento de pé antes de o outro sistema mandar os dados.
+  sudo systemctl enable --now facial-envio.timer >/dev/null
+  ok "facial-envio.timer habilitado (a cada 5 min; parado até o bloco integracao ser preenchido)"
 
   sleep 4
   for svc in facial-api facial-worker; do

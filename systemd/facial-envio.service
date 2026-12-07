@@ -1,0 +1,21 @@
+[Unit]
+Description=Reconhecimento Facial - Envio da lista de presentes ao sistema de gestão
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=__USER__
+Group=__USER__
+WorkingDirectory=__DIR__
+Environment=PYTHONUNBUFFERED=1
+# Baixa prioridade, como o lote: o worker reconhecendo vem primeiro.
+Nice=15
+IOSchedulingClass=idle
+# O timer dispara a cada 5 minutos; uma rodada não deveria passar de alguns
+# segundos. Se a rede travar além disso, corta antes da próxima, em vez de
+# deixar rodadas se acumulando.
+TimeoutStartSec=4min
+ExecStart=__DIR__/.venv/bin/python scripts/enviar_presentes.py
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=facial-envio

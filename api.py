@@ -45,6 +45,7 @@ from core.draw import crop_face, draw_face
 from core.face_engine import FaceEngine
 from core.imagem import LARGURAS_MINIATURA, caminho_miniatura, gerar_miniatura
 from core.imagem import ler as ler_imagem
+from core import envio
 from core.presenca import PeriodoInvalido, Presenca
 from core.presenca import iso as _iso
 from core.storage import SnapshotStore
@@ -86,8 +87,9 @@ ESCOLA_ID = str((cfg.get("escola") or {}).get("id") or "").strip()
 ESCOLA_NOME = str((cfg.get("escola") or {}).get("nome") or "").strip()
 
 # A chamada do dia, lida do banco. Mora em `core.presenca` para o envio à
-# gestão usar a MESMA montagem que as rotas, sem importar a API inteira.
-presenca = Presenca(db, SNAP_BASE, TRACKS_BASE, ESCOLA_ID)
+# gestão usar a MESMA montagem que as rotas, sem importar a API inteira — e
+# `do_config` lê pastas e escola do mesmo jeito para os dois.
+presenca = Presenca.do_config(cfg, db)
 
 # Nitidez mínima de uma amostra de cadastro — a variância do Laplaciano do
 # recorte, o mesmo número que a aba Pessoas mostra como "nitidez". 0 desliga.
@@ -674,6 +676,10 @@ def health():
         # "worker" => cadastro usa o frame publicado (funciona com o worker no ar);
         # "camera" => a API abre a câmera (só possível com o worker parado)
         "enroll_source": "worker" if _frame_do_worker() is not None else "camera",
+        # Envio da lista de presentes à gestão: fila, recusas, último erro e
+        # o último dia pulado por não ter ninguém. Só números — nenhum nome.
+        # Ninguém lê log de Pi; fila parada tem que aparecer aqui e na tela.
+        "integracao": envio.resumo(db),
     }
 
 

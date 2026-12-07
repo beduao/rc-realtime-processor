@@ -3345,6 +3345,509 @@ def presentes_nao_acusa_falta_de_id_de_quem_nao_tem_cadastro():
             "corrigível conta; igual ao /attendance")
 
 
+# --------------------------------------------------------------------------- #
+# envio à gestão (scripts/enviar_presentes.py) — sem rede
+# --------------------------------------------------------------------------- #
+_TOKEN_TESTE = "TOKEN-SECRETO-123"
+
+
+class _Transporte:
+    """Faz o papel do sistema de gestão: devolve as respostas pedidas, na
+    ordem, e guarda o que recebeu. Exceção na lista é levantada (rede caiu)."""
+
+    def __init__(self, *respostas):
+        self.respostas = list(respostas)
+        self.chamadas = []
+
+    def __call__(self, url, cabecalhos, corpo, timeout):
+        self.chamadas.append({"url": url, "cabecalhos": dict(cabecalhos),
+                              "corpo": json.loads(corpo.decode("utf-8")),
+                              "timeout": timeout})
+        r = self.respostas.pop(0) if self.respostas else 200
+        if isinstance(r, BaseException):
+            raise r
+        return r
+
+
+def _cenario_envio(nome, **over):
+    """API de teste com a integração configurada, e um dia fixo (23/11/2026)
+    para o teste não depender da data em que roda."""
+    import importlib
+    cfg = {"integracao.url": "https://gestao.teste/presencas",
+           "integracao.auth_header": "Authorization",
+           "integracao.auth_prefixo": "Bearer ",
+           "integracao.token": _TOKEN_TESTE,
+           "integracao.horario": "09:30",
+           "integracao.timeout_segundos": 7,
+           "escola.id": "ESC-001"}
+    cfg.update(over)
+    c, _ = _api_cliente(nome, **cfg)
+    api = importlib.import_module("api")
+    meia = time.mktime((2026, 11, 23, 0, 0, 0, 0, 0, -1))
+    return c, api.db, meia
+
+
+def _enviar(meia, horas, *args, transporte=None, log=None):
+    """Roda o script como o timer rodaria, às `horas` do dia de teste."""
+    from scripts.enviar_presentes import main
+    return main(list(args), transporte=transporte or _Transporte(),
+                agora=meia + horas * 3600,
+                log=(log.append if log is not None else (lambda _t: None)))
+
+
+def _entregas(db):
+    with db._connect() as con:
+        return [dict(r) for r in con.execute(
+            "SELECT dia, entrega, status, tentativas, proxima_tentativa, "
+            "ultimo_erro FROM entregas ORDER BY dia, entrega")]
+
+
+@teste
+def envio_2xx_marca_enviada_e_nao_reenvia():
+    try:
+        import fastapi.testclient  # noqa: F401
+    except ImportError:
+        return "PULADO: fastapi.testclient indisponível"
+    import re
+    c, db, meia = _cenario_envio("envio_ok")
+    ana = db.add_person("Ana", "A-1")
+    db.add_event(ana, "Ana", 0.9, "a.jpg", 1, ts=meia + 7 * 3600)
+
+    t = _Transporte(200)
+    assert _enviar(meia, 10, transporte=t) == 0
+    assert len(t.chamadas) == 1, t.chamadas
+    ch = t.chamadas[0]
+    assert ch["url"] == "https://gestao.teste/presencas" and ch["timeout"] == 7
+    assert ch["cabecalhos"]["Authorization"] == f"Bearer {_TOKEN_TESTE}"
+    corpo = ch["corpo"]
+    # a ordem e os campos do contrato
+    assert list(corpo) == ["escola_id", "dia", "entrega", "gerado_em", "total",
+                           "presentes", "meta"], list(corpo)
+    assert corpo["escola_id"] == "ESC-001" and corpo["dia"] == "2026-11-23"
+    assert corpo["entrega"] == 1 and corpo["total"] == 1
+    assert corpo["presentes"] == [{"aluno_id": "A-1", "nome": "Ana"}]
+    assert re.search(r"[+-]\d\d:\d\d$", corpo["gerado_em"]), \
+        f"offset tem que ser -03:00, com dois-pontos: {corpo['gerado_em']}"
+    # o mesmo que a rota de reconciliação devolve
+    rota = c.get("/attendance/presentes", params={"dia": "2026-11-23"}).json()
+    assert {k: rota[k] for k in ("escola_id", "dia", "total", "presentes", "meta")} \
+        == {k: corpo[k] for k in ("escola_id", "dia", "total", "presentes", "meta")}
+
+    assert [e["status"] for e in _entregas(db)] == ["enviada"]
+    t2 = _Transporte()
+    _enviar(meia, 10.1, transporte=t2)
+    assert not t2.chamadas, "reenviou o que já tinha sido aceito"
+    return ("2xx marca enviada e não reenvia; corpo na ordem do contrato, igual "
+            "à rota de reconciliação; token no cabeçalho; offset -03:00")
+
+
+@teste
+def envio_falha_fica_na_fila_com_espera_crescente():
+    try:
+        import fastapi.testclient  # noqa: F401
+    except ImportError:
+        return "PULADO: fastapi.testclient indisponível"
+    c, db, meia = _cenario_envio("envio_falha")
+    ana = db.add_person("Ana", "A-1")
+    db.add_event(ana, "Ana", 0.9, "a.jpg", 1, ts=meia + 7 * 3600)
+
+    t = _Transporte(503)
+    _enviar(meia, 10, transporte=t)
+    e = _entregas(db)[0]
+    assert e["status"] == "pendente" and e["tentativas"] == 1, e
+    assert e["ultimo_erro"] == "HTTP 503"
+    assert abs(e["proxima_tentativa"] - (meia + 10 * 3600 + 60)) < 1, "1ª espera = 1 min"
+
+    t2 = _Transporte()
+    _enviar(meia, 10 + 30 / 3600, transporte=t2)           # 30 s depois
+    assert not t2.chamadas, "tentou antes de vencer a espera"
+
+    t3 = _Transporte(TimeoutError("lento"))
+    agora = 10 + 61 / 3600
+    _enviar(meia, agora, transporte=t3)
+    e = _entregas(db)[0]
+    assert e["status"] == "pendente" and e["tentativas"] == 2, e
+    assert e["ultimo_erro"] == "timeout"
+    assert abs(e["proxima_tentativa"] - (meia + agora * 3600 + 120)) < 1, "2ª = 2 min"
+
+    # 401/403/408/429 e 5xx também voltam para a fila
+    for status in (401, 403, 408, 429, 500, 502):
+        _enviar(meia, 12, transporte=_Transporte(status))
+        e = _entregas(db)[0]
+        assert e["status"] == "pendente", (status, e)
+
+    _enviar(meia, 14, transporte=_Transporte(200))
+    assert _entregas(db)[0]["status"] == "enviada"
+    # pendente velha aparece como alerta, mesmo sem recusa
+    from core import envio
+    db.add_event(db.add_person("Bia", "B-2"), "Bia", 0.9, "b.jpg", 1,
+                 ts=meia + 7.5 * 3600)
+    _enviar(meia, 15, transporte=_Transporte(503))
+    r = envio.resumo(db, agora=meia + 15 * 3600 + 25 * 3600)
+    assert r["pendentes"] == 1 and r["alerta"] is True, r
+    return ("erro e timeout ficam pendentes com espera 1, 2... min; 401/403/408/"
+            "429/5xx reenviáveis; pendente há mais de um dia vira alerta")
+
+
+@teste
+def envio_recusa_payload_ou_url_errados_e_mostra_na_tela():
+    try:
+        import fastapi.testclient  # noqa: F401
+    except ImportError:
+        return "PULADO: fastapi.testclient indisponível"
+    from core.envio import classificar_resposta
+    for s in (200, 201, 204):
+        assert classificar_resposta(s) == "enviada", s
+    for s in (401, 403, 408, 429, 500, 503, 599):
+        assert classificar_resposta(s) == "reenviar", s
+    for s in (400, 404, 409, 422, 405, 301):
+        assert classificar_resposta(s) == "recusada", s
+
+    c, db, meia = _cenario_envio("envio_recusa")
+    ana = db.add_person("Ana", "A-1")
+    db.add_event(ana, "Ana", 0.9, "a.jpg", 1, ts=meia + 7 * 3600)
+    _enviar(meia, 10, transporte=_Transporte(404))
+    e = _entregas(db)[0]
+    assert e["status"] == "recusada" and e["ultimo_erro"] == "HTTP 404", e
+
+    t = _Transporte()
+    _enviar(meia, 12, transporte=t)                         # horas depois
+    assert not t.chamadas, "recusada não pode voltar a ser tentada sozinha"
+
+    h = c.get("/health").json()["integracao"]
+    assert h["recusadas"] == 1 and h["alerta"] is True, h
+    assert h["ultimo_erro"] == "HTTP 404" and h["situacao"] == "ok", h
+    assert h["erro_recusada"] == "HTTP 404" and h["erro_pendente"] is None, h
+
+    # corrigida a causa, o comando devolve à fila
+    t2 = _Transporte(200)
+    _enviar(meia, 13, "--reenviar-recusadas", transporte=t2)
+    assert len(t2.chamadas) == 1 and _entregas(db)[0]["status"] == "enviada"
+    h = c.get("/health").json()["integracao"]
+    assert h["recusadas"] == 0 and h["alerta"] is False, h
+    return ("400/404/409/422 (e 3xx/outros 4xx) viram recusada, param e aparecem "
+            "no /health com alerta; --reenviar-recusadas devolve à fila")
+
+
+@teste
+def envio_tela_mostra_o_erro_de_cada_situacao():
+    """Recusa e pendência pedem ações diferentes. Com um "último erro" só, uma
+    pendência com timeout depois de uma recusa por 404 fazia a faixa da
+    recusa dizer "timeout" — e mandava procurar a causa errada."""
+    from core.database import Database
+    from core import envio
+    pasta = os.path.join(TMP, "envio_erros")
+    os.makedirs(pasta, exist_ok=True)
+    db = Database(os.path.join(pasta, "e.db"))
+    t = time.time()
+    n = db.enfileirar_entrega("2026-11-22", "ESC-001", lambda n: {"entrega": n},
+                              "a", t - 3 * 86400)
+    db.registrar_tentativa("2026-11-22", n, "recusada", t - 100, "HTTP 404")
+    m = db.enfileirar_entrega("2026-11-23", "ESC-001", lambda n: {"entrega": n},
+                              "b", t - 2 * 86400)
+    db.registrar_tentativa("2026-11-23", m, "pendente", t - 10, "timeout", t + 60)
+    r = envio.resumo(db, agora=t)
+    assert r["erro_recusada"] == "HTTP 404" and r["erro_pendente"] == "timeout", r
+    assert r["ultimo_erro"] == "timeout", "o campo geral é o mais recente"
+    assert r["recusadas"] == 1 and r["pendentes"] == 1 and r["alerta"] is True
+    return "recusa mostra HTTP 404 e pendência mostra timeout, cada uma o seu"
+
+
+@teste
+def envio_so_gera_entrega_nova_quando_o_conteudo_muda():
+    try:
+        import fastapi.testclient  # noqa: F401
+    except ImportError:
+        return "PULADO: fastapi.testclient indisponível"
+    c, db, meia = _cenario_envio("envio_mudanca")
+    ana = db.add_person("Ana", "A-1")
+    bia = db.add_person("Bia", "B-2")
+    db.add_event(ana, "Ana", 0.9, "a.jpg", 1, ts=meia + 7 * 3600)
+
+    _enviar(meia, 10)
+    _enviar(meia, 10.1)
+    _enviar(meia, 10.2)
+    assert [e["entrega"] for e in _entregas(db)] == [1], "conteúdo igual gerou entrega"
+
+    # alguém novo passou: a entrega seguinte, com a lista inteira
+    db.add_event(bia, "Bia", 0.9, "b.jpg", 1, ts=meia + 10.25 * 3600)
+    t = _Transporte(503)                                    # e a rede caiu
+    _enviar(meia, 10.3, transporte=t)
+    assert t.chamadas[0]["corpo"]["entrega"] == 2
+    assert t.chamadas[0]["corpo"]["total"] == 2
+
+    # correção manual antes de a 2 sair: a 3 substitui a 2, que nunca sai
+    db.set_attendance_override("2026-11-23", ana, False, "não veio", "Op")
+    t2 = _Transporte(200)
+    _enviar(meia, 11, transporte=t2)
+    assert [ch["corpo"]["entrega"] for ch in t2.chamadas] == [3], t2.chamadas
+    assert t2.chamadas[0]["corpo"]["total"] == 1
+    estados = {e["entrega"]: e["status"] for e in _entregas(db)}
+    assert estados == {1: "enviada", 2: "substituida", 3: "enviada"}, estados
+
+    # fechar a chamada muda `conferida`: entrega nova
+    assert c.post("/attendance/close", json={"dia": "2026-11-23"}).status_code == 200
+    t3 = _Transporte(200)
+    _enviar(meia, 12, transporte=t3)
+    assert t3.chamadas[0]["corpo"]["entrega"] == 4
+    assert t3.chamadas[0]["corpo"]["meta"]["conferida"] is True
+    return ("conteúdo igual não gera entrega; passagem, correção e fechamento "
+            "geram a seguinte; pendente velha vira substituida e não sai")
+
+
+@teste
+def envio_respeita_horario_e_pega_correcao_do_dia_anterior():
+    try:
+        import fastapi.testclient  # noqa: F401
+    except ImportError:
+        return "PULADO: fastapi.testclient indisponível"
+    c, db, meia = _cenario_envio("envio_horario")
+    ana = db.add_person("Ana", "A-1")
+    bia = db.add_person("Bia", "B-2")
+    db.add_event(ana, "Ana", 0.9, "a.jpg", 1, ts=meia + 7 * 3600)
+
+    t = _Transporte()
+    _enviar(meia, 9, transporte=t)                          # antes das 09:30
+    assert not t.chamadas and not _entregas(db), "enviou antes do horário"
+    _enviar(meia, 9.5, transporte=t)                        # 09:30 em ponto
+    assert len(t.chamadas) == 1
+
+    # dia seguinte, 08:00 (antes do horário dele): alguém corrige o dia 23
+    db.set_attendance_override("2026-11-23", bia, True, "veio", "Op")
+    t2 = _Transporte()
+    _enviar(meia, 24 + 8, transporte=t2)
+    assert [(ch["corpo"]["dia"], ch["corpo"]["entrega"]) for ch in t2.chamadas] \
+        == [("2026-11-23", 2)], t2.chamadas
+    assert t2.chamadas[0]["corpo"]["total"] == 2
+
+    # dia passado que nunca foi enviado só sai com --dia
+    db.add_event(ana, "Ana", 0.9, "x.jpg", 1, ts=meia - 3 * 86400 + 7 * 3600)
+    t3 = _Transporte()
+    _enviar(meia, 24 + 10, transporte=t3)
+    assert "2026-11-20" not in {ch["corpo"]["dia"] for ch in t3.chamadas}
+    _enviar(meia, 24 + 10.1, "--dia", "2026-11-20", transporte=t3)
+    assert ("2026-11-20", 1) in {(ch["corpo"]["dia"], ch["corpo"]["entrega"])
+                                 for ch in t3.chamadas}
+    return ("nada antes do horário; envio às 09:30; correção do dia anterior sai "
+            "na manhã seguinte; dia nunca enviado só com --dia")
+
+
+@teste
+def envio_sem_config_nao_envia_nem_enfileira():
+    try:
+        import fastapi.testclient  # noqa: F401
+    except ImportError:
+        return "PULADO: fastapi.testclient indisponível"
+    c, db, meia = _cenario_envio("envio_sem_cfg", **{
+        "integracao.url": "", "integracao.token": ""})
+    ana = db.add_person("Ana", "A-1")
+    db.add_event(ana, "Ana", 0.9, "a.jpg", 1, ts=meia + 7 * 3600)
+    t, log = _Transporte(), []
+    assert _enviar(meia, 10, transporte=t, log=log) == 0, "tem que sair com sucesso"
+    assert not t.chamadas and not _entregas(db), "sem config não pode haver fila"
+    assert any("não configurada" in l and "integracao.url" in l
+               and "integracao.token" in l for l in log), log
+    assert c.get("/health").json()["integracao"]["situacao"] == "nao_configurada"
+
+    # sem horário: o agendamento não roda (mas --dia, manual, roda)
+    c, db, meia = _cenario_envio("envio_sem_horario", **{"integracao.horario": ""})
+    ana = db.add_person("Ana", "A-1")
+    db.add_event(ana, "Ana", 0.9, "a.jpg", 1, ts=meia + 7 * 3600)
+    t = _Transporte()
+    _enviar(meia, 10, transporte=t)
+    assert not t.chamadas and not _entregas(db)
+    assert c.get("/health").json()["integracao"]["situacao"] == "sem_horario"
+    _enviar(meia, 10, "--dia", "2026-11-23", transporte=t)
+    assert len(t.chamadas) == 1
+    return ("sem url/token: sai com 0, sem fila nem tentativa, situação no "
+            "/health; sem horário o timer para, --dia ainda funciona")
+
+
+@teste
+def envio_dry_run_monta_e_mostra_sem_gravar_nem_enviar():
+    try:
+        import fastapi.testclient  # noqa: F401
+    except ImportError:
+        return "PULADO: fastapi.testclient indisponível"
+    c, db, meia = _cenario_envio("envio_dry", **{"integracao.url": ""})
+    ana = db.add_person("Ana", "A-1")
+    db.add_event(ana, "Ana", 0.9, "a.jpg", 1, ts=meia + 7 * 3600)
+    t, log = _Transporte(), []
+    _enviar(meia, 8, "--dry-run", "--dia", "2026-11-23", transporte=t, log=log)
+    assert not t.chamadas, "dry-run enviou"
+    assert not _entregas(db), "dry-run gravou na fila"
+    assert db.estado_integracao("ultima_execucao") is None, "dry-run gravou estado"
+    saida = "\n".join(log)
+    # monta mesmo sem config e antes do horário: é para ver o payload antes
+    assert '"entrega": 1' in saida and '"aluno_id": "A-1"' in saida, saida
+    assert "Nada foi gravado nem enviado" in saida
+    return "sem config e fora do horário, mostra o payload; não envia nem grava nada"
+
+
+@teste
+def envio_pula_dia_sem_ninguem_e_registra_no_health():
+    try:
+        import fastapi.testclient  # noqa: F401
+    except ImportError:
+        return "PULADO: fastapi.testclient indisponível"
+    c, db, meia = _cenario_envio("envio_vazio")
+    db.add_person("Ana", "A-1")                             # cadastrada, ninguém passou
+    t, log = _Transporte(), []
+    _enviar(meia, 10, transporte=t, log=log)
+    assert not t.chamadas and not _entregas(db), "mandou lista de um dia vazio"
+    pulos = [l for l in log if "dia pulado" in l]
+    assert len(pulos) == 1 and "nenhuma passagem" in pulos[0], log
+    _enviar(meia, 10.1, transporte=t, log=log)
+    assert len([l for l in log if "dia pulado" in l]) == 1, "repetiu o aviso"
+    h = c.get("/health").json()["integracao"]
+    assert h["dia_pulado"] == {"dia": "2026-11-23",
+                               "motivo": "nenhuma passagem nem correção registrada no dia"}, h
+    assert h["situacao"] == "ok" and h["ultima_execucao"], h
+    return ("dia sem passagem nem correção não é enviado; o pulo vai uma vez ao "
+            "log e fica no /health, separando 'não teve aula' de 'Pi fora do ar'")
+
+
+@teste
+def envio_nao_poe_token_nem_nome_no_log():
+    try:
+        import fastapi.testclient  # noqa: F401
+    except ImportError:
+        return "PULADO: fastapi.testclient indisponível"
+    import urllib.error
+    c, db, meia = _cenario_envio("envio_sigilo")
+    ana = db.add_person("Ana Sigilosa", "A-1")
+    db.add_event(ana, "Ana Sigilosa", 0.9, "a.jpg", 1, ts=meia + 7 * 3600)
+    log = []
+    falha = urllib.error.URLError(OSError(
+        f"falhou em https://gestao.teste/presencas?token={_TOKEN_TESTE}"))
+    _enviar(meia, 10, transporte=_Transporte(falha), log=log)
+    _enviar(meia, 11, transporte=_Transporte(422), log=log)
+    texto = "\n".join(log) + "\n" + json.dumps(_entregas(db))
+    texto += json.dumps(c.get("/health").json())
+    assert _TOKEN_TESTE not in texto, "token vazou para log, banco ou /health"
+    assert "Sigilosa" not in texto, "nome de criança vazou para log ou /health"
+    assert _entregas(db)[0]["ultimo_erro"] == "HTTP 422"
+    return "nem token nem nome no log, na coluna de erro ou no /health"
+
+
+@teste
+def envio_nao_segue_redirecionamento():
+    """Servidores de verdade, só em 127.0.0.1 (sem internet). O urllib, por
+    padrão, transforma POST redirecionado em GET sem corpo, leva o token para
+    o endereço novo e devolve o 200 desse GET: a entrega ficava `enviada` sem
+    a lista ter chegado."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from core.envio import classificar_resposta, transporte_http
+
+    recebido_no_outro = []
+
+    class Outro(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def _responder(self):
+            recebido_no_outro.append((self.command, self.headers.get("Authorization")))
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        do_GET = do_POST = _responder
+
+    class Gestao(BaseHTTPRequestHandler):
+        """Responde com o código pedido no caminho: POST /301 → 301."""
+
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            codigo = int(self.path.strip("/"))
+            self.send_response(codigo)
+            if 300 <= codigo < 400:
+                self.send_header("Location",
+                                 f"http://127.0.0.1:{outro.server_port}/destino")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    outro = HTTPServer(("127.0.0.1", 0), Outro)
+    gestao = HTTPServer(("127.0.0.1", 0), Gestao)
+    for s in (outro, gestao):
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+    cab = {"Content-Type": "application/json",
+           "Authorization": f"Bearer {_TOKEN_TESTE}"}
+
+    def post(codigo):
+        return transporte_http(f"http://127.0.0.1:{gestao.server_port}/{codigo}",
+                               cab, b'{"presentes": []}', 5)
+
+    try:
+        for codigo in (301, 302, 303, 307, 308):
+            status = post(codigo)
+            assert status == codigo, \
+                f"{codigo} foi seguido e virou {status} ({classificar_resposta(status)})"
+            assert classificar_resposta(status) == "recusada", codigo
+        assert not recebido_no_outro, \
+            f"o endereço do redirecionamento recebeu pedido com token: {recebido_no_outro}"
+        # o caminho normal continua igual
+        assert (post(200), post(404), post(503)) == (200, 404, 503)
+    finally:
+        for s in (outro, gestao):
+            s.shutdown()
+            s.server_close()
+    return ("301/302/303/307/308 voltam como código e viram recusada; o endereço "
+            "do redirecionamento não recebe nada; 2xx, 4xx e 5xx seguem iguais")
+
+
+@teste
+def envio_dia_pulado_sai_do_health_quando_alguem_chega_depois():
+    try:
+        import fastapi.testclient  # noqa: F401
+    except ImportError:
+        return "PULADO: fastapi.testclient indisponível"
+    c, db, meia = _cenario_envio("envio_pulado_depois")
+    ana = db.add_person("Ana", "A-1")
+    bia = db.add_person("Bia", "B-2")
+    _enviar(meia, 9.5)                                      # 09:30, ninguém passou
+    h = c.get("/health").json()["integracao"]
+    assert (h["dia_pulado"] or {}).get("dia") == "2026-11-23", h
+
+    db.add_event(ana, "Ana", 0.9, "a.jpg", 1, ts=meia + 9.6 * 3600)   # 09:36
+    t = _Transporte(200)
+    _enviar(meia, 9.75, transporte=t)
+    assert [ch["corpo"]["total"] for ch in t.chamadas] == [1], t.chamadas
+    h = c.get("/health").json()["integracao"]
+    assert h["dia_pulado"] is None, f"/health diz pulado um dia que foi enviado: {h}"
+
+    # entrega de um dia não apaga o pulo de outro
+    outro = {"dia": "2026-11-20", "motivo": "nenhuma passagem"}
+    db.salvar_estado_integracao("dia_pulado", outro, meia)
+    db.add_event(bia, "Bia", 0.9, "b.jpg", 1, ts=meia + 9.8 * 3600)
+    _enviar(meia, 10, transporte=_Transporte(200))
+    assert [e["entrega"] for e in _entregas(db)] == [1, 2]
+    assert db.estado_integracao("dia_pulado") == outro
+    return ("dia pulado às 09:30 que ganha passagem depois sai do /health ao ser "
+            "enviado; o pulo de outro dia fica")
+
+
+@teste
+def painel_mostra_aviso_de_envio_parado():
+    """O aviso tem que existir na tela e ser alimentado pelo /health — guarda
+    estática, porque o teste não roda navegador."""
+    import re
+    js = open(os.path.join(RAIZ, "web", "app.js"), encoding="utf-8").read()
+    html = open(os.path.join(RAIZ, "web", "index.html"), encoding="utf-8").read()
+    assert 'id="aviso-integracao"' in html
+    corpo = re.search(r"async function atualizarSaude\(\)\s*\{(.*?)\n\}", js, re.S)
+    assert corpo and "desenharAvisoIntegracao(h.integracao)" in corpo.group(1)
+    aviso = re.search(r"function desenharAvisoIntegracao\(i\)\s*\{(.*?)\n\}", js, re.S)
+    assert aviso, "função do aviso sumiu"
+    for campo in ("alerta", "recusadas", "pendente_mais_antiga_horas",
+                  "erro_recusada", "erro_pendente"):
+        assert campo in aviso.group(1), campo
+    assert "innerHTML = \"\"" in aviso.group(1) and "faixa(" in aviso.group(1)
+    return "aviso na aba Chamada alimentado pelo /health, montado com faixa()"
+
+
 def _arquivo(base, rel, largura=40):
     caminho = os.path.join(base, rel)
     os.makedirs(os.path.dirname(caminho), exist_ok=True)

@@ -208,7 +208,34 @@ async function atualizarSaude() {
     partes.push(h.worker_ativo ? "worker ativo" : "worker parado?");
     $("#estado-api").textContent = partes.join(" · ");
     $("#estado-api").className = "estado";
+    desenharAvisoIntegracao(h.integracao);
   } catch { /* o erro já apareceu em outro lugar */ }
+}
+
+/* Envio à gestão parado vira aviso na aba Chamada.
+ *
+ * A fila não tem limite de tentativas, e o erro dela ia só para o log do Pi —
+ * que ninguém lê. Sem isto, uma integração quebrada duraria semanas sem
+ * ninguém ver. Só números: nenhum nome de criança passa por aqui. */
+function desenharAvisoIntegracao(i) {
+  const caixa = $("#aviso-integracao");
+  caixa.innerHTML = "";
+  if (!i || !i.alerta) return;
+  // Cada faixa com o erro da SUA situação: uma recusa (ex.: HTTP 404) e uma
+  // pendência (ex.: timeout) pedem ações diferentes.
+  const motivo = (e) => (e ? ` Último erro: ${e}.` : "");
+  if (i.recusadas) {
+    caixa.append(faixa("erro",
+      negrito(`${i.recusadas} entrega(s) recusada(s) pelo sistema de gestão.`),
+      ` Não são reenviadas sozinhas: corrija a causa e rode no Pi `,
+      codigo("python scripts/enviar_presentes.py --reenviar-recusadas"),
+      `.${motivo(i.erro_recusada)}`));
+  }
+  if (i.pendente_mais_antiga_horas != null && i.pendente_mais_antiga_horas > 24) {
+    caixa.append(faixa("aviso",
+      negrito(`${i.pendentes} entrega(s) para a gestão pendente(s) há mais de um dia.`),
+      ` O Pi continua tentando sozinho.${motivo(i.erro_pendente)}`));
+  }
 }
 
 /* ------------------------------------------------------------- abas ------ */

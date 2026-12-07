@@ -29,9 +29,47 @@ escola:
   # que recebe de várias escolas e precisa saber de quem é cada lista. Use o
   # mesmo código que a gestão já usa; não invente um paralelo.
   #
-  # Pode ficar vazio num piloto de escola única.
+  # Pode ficar vazio num piloto de escola única — mas o envio à gestão
+  # (bloco integracao, abaixo) só liga com ele preenchido: lista sem
+  # escola não tem dono do outro lado.
   id: ""
   nome: ""
+
+integracao:
+  # Envio da lista de presentes ao sistema de gestão da escola (contagem da
+  # merenda), por POST, pelo scripts/enviar_presentes.py — que o timer
+  # facial-envio.timer roda a cada 5 minutos.
+  #
+  # Tudo vazio = integração desligada: o timer pode ficar ligado, e o script
+  # só registra "não configurada" e sai, sem fila nem tentativa. Para ligar,
+  # preencha url, auth_header, token e horario (e o escola.id acima).
+  #
+  # O token é segredo: este arquivo NÃO vai para o repositório (está no
+  # .gitignore), e o script nunca o escreve no log.
+
+  # Endereço completo do POST, como o outro sistema informar.
+  # Ex.: "https://gestao.exemplo.org/api/presencas"
+  url: ""
+
+  # Nome do cabeçalho de autenticação. Ex.: "Authorization" ou "X-API-Key".
+  auth_header: ""
+
+  # O que vem antes do token, no valor do cabeçalho. Com "Authorization" é
+  # quase sempre "Bearer " (com o espaço no fim, e entre aspas). Vazio se o
+  # cabeçalho levar só o token.
+  auth_prefixo: ""
+
+  # O token que o sistema de gestão gerar para esta escola.
+  token: ""
+
+  # Horário do primeiro envio do dia, HH:MM (ex.: "09:30"). A partir dele,
+  # toda mudança na lista gera envio novo. O timer roda nos minutos múltiplos
+  # de 5, então um horário como 09:30 sai exatamente às 09:30 e um como 09:32
+  # sai às 09:35. Vazio = o agendamento não roda.
+  horario: ""
+
+  # Quanto esperar a resposta de cada POST antes de desistir e reagendar.
+  timeout_segundos: 10
 
 api:
   host: "0.0.0.0"

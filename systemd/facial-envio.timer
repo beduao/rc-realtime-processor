@@ -1,0 +1,17 @@
+[Unit]
+Description=Dispara o envio da lista de presentes à gestão a cada 5 minutos
+
+[Timer]
+# Um timer só faz as duas coisas: o primeiro envio do dia e a drenagem da
+# fila. O horário NÃO está aqui de propósito: o script lê `integracao.horario`
+# do config.yaml a cada rodada, então mudar o horário é só editar o config —
+# sem reinstalar unidade do systemd.
+#
+# Alinhado ao relógio (minutos 00, 05, 10...) e com precisão de 1 s: um
+# horário como 09:30 dispara às 09:30, não "por volta de". Sem o AccuracySec,
+# o systemd pode atrasar até 1 minuto para agrupar despertares.
+OnCalendar=*:0/5
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
