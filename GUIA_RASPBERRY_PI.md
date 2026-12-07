@@ -324,7 +324,9 @@ O script faz, em ordem, e para com mensagem clara se algo falhar:
 5. Baixa e valida os modelos ONNX.
 6. Cria o `config.yaml` a partir do preset de Pi e grava a URL da câmera.
 7. Testa a câmera.
-8. Instala e liga os serviços `facial-worker`, `facial-api` e a limpeza diária.
+8. Instala e liga os serviços `facial-worker`, `facial-api`, a limpeza diária,
+   o lote do modo captura e o envio à gestão (este fica parado até o bloco
+   `integracao:` ser preenchido — seção 6.7).
 
 Opções úteis:
 
@@ -595,12 +597,40 @@ Cada pessoa aparece com a origem da informação:
 | ✏️ marcado ausente | você corrigiu: o sistema identificou por engano |
 | ❔ não identificado | não detectado e não corrigido |
 
-**Fechar a chamada** registra que uma pessoa conferiu. Depois disso ela aparece
-como `conferida: true` na API, e as correções ficam travadas até você reabrir.
-Só uma chamada conferida deveria alimentar falta em outro sistema.
+**Fechar a chamada** registra que uma pessoa conferiu e **congela** o dia: a
+chamada fica guardada exatamente como estava na tela, numa versão numerada.
+Depois disso nada a muda sozinho — nem o lote reprocessando, nem a retenção
+apagando fotos e trilhas. Na API ela aparece com `conferida: true` e
+`congelada: true`. Só uma chamada conferida deveria alimentar falta em outro
+sistema.
 
-Duas travas: não dá para fechar com trilhas aguardando reconhecimento (fecharia
-incompleta), e não dá para corrigir uma chamada já fechada sem reabrir antes.
+**Congelada não quer dizer definitiva.** Para corrigir, clique em **Reabrir**,
+ajuste e feche de novo. O novo fechamento vira a versão seguinte (2, 3…), e a
+anterior continua guardada: quem já recebeu a versão 1 consegue ver que a
+chamada foi corrigida depois. A faixa verde da aba diz qual versão está
+valendo; com a chamada reaberta, uma faixa avisa qual número ela terá ao
+fechar.
+
+Três travas: não dá para fechar com trilhas deste dia aguardando
+reconhecimento (fecharia incompleta), não dá para corrigir uma chamada fechada
+sem reabrir antes, e não dá para fechar de novo uma chamada que já está
+fechada.
+
+**Reabrir um dia antigo**, cujas trilhas a retenção já apagou: o que o sistema
+detectou vem da última versão fechada (faixa "Base da versão N", sem fotos), e
+as correções continuam valendo. Sem isso, reabrir mostraria todo mundo
+ausente.
+
+**Remover um aluno do cadastro** (aba Pessoas) é a única coisa que altera uma
+chamada fechada sem reabrir. Em todas as opções saem as fotos e a biometria; o
+que muda é a chamada:
+
+- **"Manter o nome nas chamadas"** (padrão): o nome continua, como presente ou
+  ausente, nos dias em que ele estava matriculado, só sem a foto;
+- **"Manter as chamadas sem identificar o aluno"**: a linha fica, para a
+  contagem do dia não mudar, mas sem nome nem ID;
+- **"Apagar tudo, inclusive o histórico"**: ele sai também das chamadas
+  fechadas, porque um pedido de exclusão vale para o registro congelado.
 
 ### As correções medem o sistema
 
@@ -628,7 +658,7 @@ GET http://IP_DO_PI:8000/attendance?dia=2026-08-20
 GET http://IP_DO_PI:8000/attendance?dia=2026-08-20&inicio=07:00&fim=08:00
 ```
 
-Três campos merecem atenção de quem for consumir:
+Quatro campos merecem atenção de quem for consumir:
 
 **`completo`** — vem `false` quando ainda há trilhas na fila de reconhecimento.
 A chamada está **incompleta** nesse caso. Quem gravar falta sem checar isso vai
@@ -640,6 +670,20 @@ não identificou (`"origem": "nao_identificado"` em cada item), e isso pode ser
 falha de captura, criança que passou fora do enquadramento ou score abaixo do
 limiar. Transformar isso em falta é decisão do outro sistema, e deveria passar
 por conferência humana: só trate como falta com `conferida: true`.
+
+**`versao`** — chamada fechada vem congelada (`congelada: true`) e numerada.
+Se a escola reabrir e fechar de novo, o número sobe: `versao` maior que a que
+você gravou significa que a chamada foi corrigida depois da entrega. Uma
+versão anterior continua disponível, marcada `versao_vigente: false` e com um
+`aviso` dizendo que é histórico:
+
+```
+GET http://IP_DO_PI:8000/attendance?dia=2026-08-20&versao=1
+GET http://IP_DO_PI:8000/attendance/versoes?dia=2026-08-20     # todas, e qual vale
+```
+
+A versão congelada é do dia inteiro: com `inicio`/`fim`, a resposta é
+recalculada na hora, não congelada.
 
 **`aluno_id`** — o identificador ESTÁVEL que o sistema de gestão emite, e é
 por ele que os dois sistemas se casam. O `person_id` continua na resposta, mas
@@ -767,6 +811,187 @@ revogar um sem derrubar o outro.
 requisições passarão a chegar de `127.0.0.1` e a regra liberaria tudo. Nesse
 caso é obrigatório usar `--forwarded-allow-ips` no uvicorn para que o IP real
 do cliente seja considerado.
+
+## 6.7 Envio à gestão: a lista de presentes por POST
+
+O sistema de gestão da escola usa a lista de presentes para a **contagem da
+merenda**, e a recebe **por envio do Pi**: o Pi faz POST, o outro lado não
+precisa buscar. A rota `GET /attendance/presentes` da seção 6.6 continua
+existindo, para conferência.
+
+Quem envia é o `scripts/enviar_presentes.py`, que o timer `facial-envio.timer`
+roda a cada 5 minutos. O `install_pi.sh` já deixa o timer ligado; enquanto o
+bloco `integracao:` estiver vazio, cada rodada só registra "não configurada" e
+sai, sem fila e sem tentativa.
+
+### O que é enviado
+
+```json
+{
+  "escola_id": "ESC-001",
+  "dia": "2026-11-23",
+  "entrega": 3,
+  "gerado_em": "2026-11-23T09:30:04-03:00",
+  "total": 47,
+  "presentes": [{"aluno_id": "A7F3C921", "nome": "fulano de tal"}],
+  "meta": {"conferida": false, "completo": true, "sem_aluno_id": 0}
+}
+```
+
+Regras combinadas com o desenvolvedor da gestão:
+
+- a chave é `escola_id` + `dia`, e **cada envio substitui a lista inteira do
+  dia** — não acumula;
+- `entrega` sobe a cada envio do mesmo dia, e eles descartam uma entrega menor
+  que a já processada;
+- **toda mudança na lista gera envio novo**: passagem nova, correção na aba
+  Chamada, fechamento da chamada. O Pi não espera `conferida: true`, que pode
+  nunca acontecer.
+
+### Ligar
+
+Preencha no `config.yaml` **do Pi** (o arquivo não vai para o repositório) o
+`escola.id` e o bloco `integracao:`, com o que o desenvolvedor da gestão
+informar:
+
+```yaml
+integracao:
+  url: "https://gestao.exemplo.org/api/presencas"
+  auth_header: "Authorization"   # ou "X-API-Key", o que eles usarem
+  auth_prefixo: "Bearer "        # com o espaço no fim, entre aspas; vazio se for só o token
+  token: "o-token-que-eles-gerarem"
+  horario: "09:30"               # HH:MM do primeiro envio do dia
+  timeout_segundos: 10           # só mude se eles pedirem
+```
+
+Não precisa reiniciar nada: cada rodada lê o config de novo.
+
+Use **`https://`** na URL. Com `http://` o token vai em texto claro, e se o
+servidor deles redirecionar para `https://` a entrega é recusada (o Pi não
+segue redirecionamento — veja abaixo).
+
+Antes de ligar de verdade, veja o que seria enviado:
+
+```bash
+cd ~/rc-realtime-processor
+.venv/bin/python scripts/enviar_presentes.py --dry-run                  # hoje
+.venv/bin/python scripts/enviar_presentes.py --dry-run --dia 2026-11-23
+```
+
+O `--dry-run` monta a lista mesmo sem config e fora do horário, não grava nada
+e não envia nada. **Ele mostra nomes de crianças na tela**: rode no terminal,
+não cole a saída em e-mail ou chat.
+
+### Quando sai
+
+- **Hoje, a partir do `horario`.** Antes dele nada sai, porque a lista ainda
+  está incompleta. Depois, cada mudança vira entrega nova na rodada seguinte.
+  O timer roda nos minutos 00, 05, 10…: um horário de 09:30 sai às 09:30, um
+  de 09:32 sai às 09:35.
+- **Dias anteriores:** os últimos 7 dias que já tiveram envio são remontados a
+  cada rodada. Um fechamento ou correção feito dias depois sai sozinho.
+- **Dia passado que nunca foi enviado** (Pi desligado, integração ainda não
+  configurada) **não sai sozinho** — senão, no dia em que o config fosse
+  preenchido, o Pi mandaria por conta própria a semana inteira de piloto. Para
+  mandar um dia específico:
+
+  ```bash
+  .venv/bin/python scripts/enviar_presentes.py --dia 2026-11-23
+  ```
+
+- **Dia sem ninguém** (nenhuma passagem nem correção) **não é enviado**:
+  mandar 0 faria a cozinha preparar para ninguém. O pulo fica registrado em
+  `dia_pulado` no `/health`, para separar "não teve aula" de "o Pi estava
+  desligado", que não registra nada. Se alguém passar depois do horário, o dia
+  é enviado normalmente e o registro some.
+
+### Quando o outro lado não aceita
+
+Cada envio fica numa fila no banco (`data.db`), que sobrevive a queda de rede e
+a reinício do Pi. O que acontece depende da resposta:
+
+| resposta | o que o Pi faz |
+|---|---|
+| 2xx | **enviada**, fim |
+| 401, 403, 408, 429, 5xx, timeout, rede fora | **tenta de novo sozinho**: espera 1, 2, 4, 8… até 60 min entre tentativas, sem limite |
+| 400, 404, 409, 422, 3xx e qualquer outra | **recusada**: para e avisa na tela; só volta à fila quando alguém mandar |
+
+A diferença existe porque reenviar não conserta payload nem URL errados.
+Tentar de novo a cada hora para sempre, com o erro só no log, faria a merenda
+ficar semanas sem dado sem ninguém perceber.
+
+**O Pi não segue redirecionamento.** Por padrão, o Python transformaria um
+POST redirecionado num GET **sem a lista**, levando o token para o endereço
+novo, e marcaria como enviada uma lista que nunca chegou. Por isso 301, 302 e
+os demais 3xx viram recusada, com "HTTP 301" na tela: a URL no config precisa
+ser corrigida para o endereço final.
+
+Só a entrega mais nova de cada dia importa, porque cada uma é a lista inteira.
+Quando entra uma nova, as antigas ainda pendentes ou recusadas daquele dia
+viram `substituida` e não saem mais.
+
+### As faixas na aba Chamada
+
+**Vermelha — "entrega(s) recusada(s) pelo sistema de gestão".** Traz o último
+erro. O que ele costuma significar:
+
+| erro | causa provável | o que fazer |
+|---|---|---|
+| `HTTP 404` | URL errada | corrigir `integracao.url` |
+| `HTTP 301`, `302`, `303`, `307`, `308` | URL antiga, ou `http://` em vez de `https://` | trocar pela URL final |
+| `HTTP 400`, `422` | eles não aceitaram o conteúdo | conversar com o desenvolvedor da gestão |
+| `HTTP 409` | conflito do lado deles | conversar com o desenvolvedor da gestão |
+
+Corrigida a causa, devolva as recusadas à fila:
+
+```bash
+.venv/bin/python scripts/enviar_presentes.py --reenviar-recusadas
+```
+
+**Amarela — "pendente(s) há mais de um dia".** O Pi continua tentando sozinho.
+Se o erro for `timeout` ou `rede: …`, o problema é a internet do Pi ou o
+servidor deles. Se for `HTTP 401` ou `403`, o token está errado ou foi
+revogado: corrija no config, e a próxima tentativa já usa o novo.
+
+### Acompanhar
+
+```bash
+sudo journalctl -u facial-envio -n 50 --no-pager   # o que cada rodada fez
+systemctl list-timers facial-envio.timer            # quando é a próxima rodada
+curl -s http://localhost:8000/health                # bloco "integracao"
+```
+
+No `/health`, o bloco `integracao` diz:
+
+- `situacao`: `ok`, `nao_configurada`, `sem_horario` ou `erro`; `null` se o
+  envio nunca rodou (timer desligado);
+- `pendentes`, `recusadas` e o erro de cada situação (`erro_pendente`,
+  `erro_recusada`);
+- `ultimo_envio_ok` e `dia_pulado`;
+- `alerta`: `true` quando há recusada ou pendente há mais de 24 h — é o que
+  acende a faixa.
+
+O log de uma rodada normal é assim, sem nome nenhum:
+
+```
+[envio] 2026-11-23: entrega 2 na fila (47 presente(s), completo=True, conferida=False)
+[envio] 2026-11-23 entrega 2: enviada (HTTP 200), 47 presente(s)
+```
+
+Rodadas em que nada mudou não escrevem nada. Avisos que se repetiriam a cada 5
+minutos ("não configurada", "sem horário") só aparecem no journal quando a
+situação muda.
+
+### Sigilo
+
+- O **token** fica só no `config.yaml` do Pi, que está no `.gitignore`. Nunca
+  vai para o log, para a coluna de erro do banco nem para o `/health`.
+- O **log** e o `/health` não têm nome de criança. A única saída com nomes é a
+  do `--dry-run`, que é rodado à mão.
+- A **resposta do servidor deles não é lida**: só o código importa, e um
+  servidor que devolvesse o que recebeu colocaria nomes no log.
+- O envio entrega **nome e `aluno_id` de criança a outro sistema**: entra no
+  levantamento de LGPD da seção 10.
 
 ## 7. Calibrar o limiar de reconhecimento
 
@@ -977,6 +1202,9 @@ alvo do teste. Galeria com uma pessoa só força todo rosto a casar com ela.
 | Pi travando / OOM | Desktop gráfico ligado | `sudo raspi-config` → Boot → Console |
 | Cartão cheio | Snapshots acumulados | `.venv/bin/python scripts/cleanup_snapshots.py --days 7` |
 | `bash: $'\r': command not found` | Arquivo salvo com CRLF (Windows) | `sed -i 's/\r$//' install_pi.sh` |
+| Faixa vermelha "entrega(s) recusada(s)" na Chamada | URL errada, redirecionamento ou conteúdo recusado pela gestão | Seção 6.7, "As faixas na aba Chamada" |
+| Faixa amarela "pendente há mais de um dia" | Pi sem internet, servidor da gestão fora, token errado | Seção 6.7 |
+| A gestão não recebe nada, e não há faixa | Integração não configurada ou sem horário | `curl -s http://localhost:8000/health` e olhar `integracao.situacao` |
 
 Comandos do dia a dia:
 
@@ -1042,15 +1270,21 @@ Conferir antes de aplicar:
 
 ### Excluir uma pessoa
 
-Pelo painel, em **Pessoas**, com duas opções:
+Pelo painel, em **Pessoas**: selecione a pessoa, escolha uma das três opções e
+confirme. **Em todas saem as fotos e a biometria** (os vetores do rosto), nas
+duas pastas de imagem — snapshots e recortes de trilha —, e a pessoa deixa de
+ser reconhecida em até 10 segundos (o worker relê os cadastros nesse
+intervalo). Para dado biométrico de criança, "excluir" precisa
+excluir de fato. O que muda entre as opções é o histórico:
 
-- **Anonimizar** — remove a pessoa, os embeddings e **todas as fotos**, mas
-  mantém as linhas de passagem com identificação removida. A estatística de
-  "alguém passou às 7:42" sobrevive; quem passou, não.
-- **Apagar tudo** — remove também os registros de passagem. Sem desfazer.
+| opção no painel | nas chamadas | nas passagens registradas | quando usar |
+|---|---|---|---|
+| **Manter o nome nas chamadas** (padrão) | o nome continua, como presente ou ausente, nos dias em que estava matriculado; some das chamadas seguintes | ficam, sem imagem | aluno que saiu da escola: a chamada é registro escolar |
+| **Manter as chamadas sem identificar** | nas fechadas, a linha fica sem nome nem ID, e a contagem do dia não muda; nas abertas, ele some | ficam, como anônimas | quando a identidade precisa sair, mas os totais dos dias já fechados precisam continuar batendo |
+| **Apagar tudo** | some de todas, inclusive das fechadas | apagadas | pedido de exclusão dos responsáveis; cadastro de teste ou feito errado |
 
-Nos dois casos as imagens saem do disco, nas duas pastas — snapshots e recortes
-de trilha. Para dado biométrico de criança, "excluir" precisa excluir de fato.
+**Nenhuma das três pode ser desfeita**, porque a biometria sai em todas. Se o
+aluno voltar, cadastre de novo: o ID dele fica livre para isso.
 
 Backup do que importa (cadastros e histórico):
 
@@ -1071,11 +1305,15 @@ Antes de colocar em produção na organização:
 - **Sinalize o ambiente** de forma visível: "Local monitorado por reconhecimento
   facial".
 - Defina **prazo de retenção** (é o `--days` da limpeza) e documente-o.
-- Restrinja quem acessa o painel: hoje a API **não tem autenticação**. Mantenha
-  o Pi em rede interna, nunca exposto à internet, e considere adicionar
-  autenticação antes de qualquer uso real.
+- Restrinja quem acessa o painel: pela rede, a API exige token (seção 6.6,
+  "Protegendo o acesso"), mas **sem HTTPS o token trafega em texto claro**.
+  Mantenha o Pi em rede interna, nunca exposto à internet, e ligue HTTPS antes
+  do uso com crianças reais.
 - Tenha um caminho para **atender pedidos de exclusão** (remover a pessoa pelo
   painel apaga os embeddings dela).
+- O envio à gestão (seção 6.7) entrega **nome e `aluno_id` de criança a outro
+  sistema**, todo dia. É compartilhamento de dado de menor com finalidade
+  própria (a merenda), e precisa constar no mesmo levantamento.
 
 Nada aqui é orientação jurídica — vale validar com quem responde por proteção
 de dados na organização antes de ligar isso em produção.

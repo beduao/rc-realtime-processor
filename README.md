@@ -47,6 +47,7 @@ Câmera Intelbras ──RTSP──► worker.py ──┐
 | `scripts/check_local.py` | Verifica se dá para rodar worker e API (com o painel) nesta máquina |
 | `scripts/recognize_batch.py` | Fase 2 do modo captura: reconhece por votação e gera a presença |
 | `scripts/set_mode.py` | Alterna entre `realtime` e `captura` sem reiniciar o serviço |
+| `scripts/enviar_presentes.py` | Envia a lista de presentes ao sistema de gestão (fila, reenvio; regras em `core/envio.py`) |
 | `tests/test_all.py` | Suíte de regressão (roda sem câmera e sem os modelos) |
 | `scripts/cleanup_snapshots.py` | Retenção de snapshots (protege o cartão SD) |
 | `models/download_models.py` | Baixa e valida os modelos ONNX |
@@ -132,7 +133,8 @@ chmod +x install_pi.sh
 
 O `install_pi.sh` valida o hardware, instala o OpenCV correto, baixa os modelos,
 cria o `config.yaml` a partir do preset de Pi, testa a câmera e liga os serviços
-`facial-worker`, `facial-api` e a limpeza diária de snapshots.
+`facial-worker`, `facial-api`, a limpeza diária de snapshots, o lote do modo
+captura e o envio à gestão (parado até o bloco `integracao:` ser preenchido).
 
 Depois da instalação, preencha o bloco `escola:` do `config.yaml` com o código
 da escola (veja [Uma escola por Pi](#uma-escola-por-pi-e-o-id-do-aluno)) e
@@ -154,7 +156,8 @@ Diagnóstico e monitoramento no Pi:
 ```bash
 .venv/bin/python scripts/check_pi.py     # ambiente, modelos, câmera e FPS real
 sudo journalctl -u facial-worker -f      # log ao vivo
-curl http://localhost:8000/health        # saúde da API, qual escola é, idade do preview
+sudo journalctl -u facial-envio -n 30    # o que o envio à gestão fez
+curl http://localhost:8000/health        # saúde da API, qual escola é, idade do preview, envio
 ```
 
 ---
@@ -182,8 +185,8 @@ escola:
 
 O `escola.id` aparece no `/health` e vai carimbado na lista de presentes, para
 quem recebe de várias escolas saber de qual veio cada lista. Pode ficar vazio
-num piloto de uma escola só. O `scripts/check_local.py` mostra qual escola a
-máquina está configurada para ser.
+num piloto de uma escola só, mas o envio à gestão não liga sem ele. O
+`scripts/check_local.py` mostra qual escola a máquina está configurada para ser.
 
 **O aluno é identificado pelo `aluno_id`**, o ID **estável** que o sistema de
 gestão da escola emite. É preenchido no cadastro (campo "ID do aluno") ou depois,
@@ -197,12 +200,35 @@ barra, hífen ou UUID, e zero à esquerda sobrevive.
 O ID é único **dentro de uma escola** (cada Pi só conhece os alunos dela). Quem
 consome de várias escolas casa pelo par `escola_id` + `aluno_id`.
 
-Rotas para integração:
+---
+
+## Integração com o sistema de gestão
+
+O sistema de gestão recebe a lista de presentes do dia **por POST do Pi**, para
+a contagem da merenda: a partir de um horário configurado, e de novo a cada
+mudança (passagem, correção, fechamento). Cada envio é a lista inteira do dia,
+numerada (`entrega`), e fica numa fila no banco que sobrevive a queda de rede e
+a reinício. Falha temporária é reenviada sozinha; URL ou conteúdo recusados
+param e aparecem numa faixa na aba Chamada.
+
+Basta preencher o bloco `integracao:` do `config.yaml` do Pi — URL, cabeçalho
+de autenticação, token e horário — e o `escola.id`. Para ver o que seria
+enviado, sem enviar:
+
+```bash
+.venv/bin/python scripts/enviar_presentes.py --dry-run
+```
+
+Formato, regras, faixas de aviso e o que fazer quando o outro lado recusa:
+**[GUIA_RASPBERRY_PI.md](GUIA_RASPBERRY_PI.md), seção 6.7**.
+
+Rotas para conferência e para outros consumidores:
 
 | Rota | Para quê |
 |---|---|
 | `GET /attendance/presentes?dia=AAAA-MM-DD` | Presentes do dia (`aluno_id` e nome), com `escola_id` e o quanto confiar na lista (`meta.completo`, `meta.conferida`) |
-| `GET /attendance?dia=AAAA-MM-DD` | A chamada inteira: presentes, ausentes, correções e versão conferida |
+| `GET /attendance?dia=AAAA-MM-DD` | A chamada inteira: presentes, ausentes, correções e versão conferida (`&versao=N` traz uma anterior) |
+| `GET /attendance/versoes?dia=AAAA-MM-DD` | Os fechamentos do dia — cada um é uma versão congelada — e qual está valendo |
 | `GET /people/by-aluno-id/{aluno_id}` | Um aluno pelo ID da gestão |
 
 `meta.sem_aluno_id` (e `sem_aluno_id` em `/attendance`) conta quem está sem ID
